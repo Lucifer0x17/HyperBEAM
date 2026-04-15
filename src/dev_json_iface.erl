@@ -572,3 +572,195 @@ aos_stack_benchmark_test_() ->
         ?assert(Iterations >= 1),
         ok
     end}.
+
+%%% Security tests for convert_unset_values/1 and the ao.unset feature.
+
+%% @doc Verify that the sentinel string in a flat map is converted to the
+%% `unset' atom, which dev_message:set/3 interprets as key removal.
+convert_unset_flat_test() ->
+    Input = #{
+        <<"price">> => <<"__ao-unset__">>,
+        <<"name">> => <<"apple">>
+    },
+    Result = convert_unset_values(Input),
+    ?assertEqual(unset, maps:get(<<"price">>, Result)),
+    ?assertEqual(<<"apple">>, maps:get(<<"name">>, Result)).
+
+%% @doc Verify recursive conversion in nested maps — a deeply nested
+%% sentinel is converted even several levels down.
+convert_unset_nested_test() ->
+    Input = #{
+        <<"outer">> => #{
+            <<"inner">> => #{
+                <<"deep-key">> => <<"__ao-unset__">>
+            }
+        }
+    },
+    Result = convert_unset_values(Input),
+    Deep = maps:get(<<"inner">>, maps:get(<<"outer">>, Result)),
+    ?assertEqual(unset, maps:get(<<"deep-key">>, Deep)).
+
+%% @doc Demonstrate that an attacker can delete a critical `device' field
+%% via a patch containing the sentinel. If a process's cached state has
+%% its `device' key unset, subsequent resolution may fall through to the
+%% default device, changing execution semantics.
+unset_device_field_via_patch_test() ->
+    Patch = #{
+        <<"device">> => <<"__ao-unset__">>
+    },
+    Converted = convert_unset_values(Patch),
+    ?assertEqual(unset, maps:get(<<"device">>, Converted)),
+    %% Applying this via dev_message:set/3 removes the key entirely.
+    Base = #{
+        <<"device">> => <<"stack@1.0">>,
+        <<"data">> => <<"hello">>
+    },
+    {ok, After} = dev_message:set(
+        Base,
+        Converted,
+        #{ hashpath => ignore }
+    ),
+    ?assertEqual(not_found, hb_ao:get(<<"device">>, After, #{})).
+
+%% @doc Show that an attacker can strip the `authority' key from a
+%% process state, potentially undermining trust delegation.
+unset_authority_field_via_patch_test() ->
+    Patch = convert_unset_values(#{
+        <<"authority">> => <<"__ao-unset__">>
+    }),
+    Base = #{
+        <<"authority">> => <<"trusted-node-address">>,
+        <<"data">> => <<"value">>
+    },
+    {ok, After} = dev_message:set(
+        Base,
+        Patch,
+        #{ hashpath => ignore }
+    ),
+    ?assertEqual(not_found, hb_ao:get(<<"authority">>, After, #{})).
+
+%% @doc Show that the `owner' key — identifying who owns a message —
+%% can be removed through the sentinel mechanism.
+unset_owner_field_via_patch_test() ->
+    Patch = convert_unset_values(#{
+        <<"owner">> => <<"__ao-unset__">>
+    }),
+    Base = #{
+        <<"owner">> => <<"process-owner-address">>,
+        <<"data">> => <<"value">>
+    },
+    {ok, After} = dev_message:set(
+        Base,
+        Patch,
+        #{ hashpath => ignore }
+    ),
+    ?assertEqual(not_found, hb_ao:get(<<"owner">>, After, #{})).
+
+%% @doc Demonstrate that a single patch can mass-delete every
+%% user-defined key in the state, simulating a state-wipe attack.
+mass_unset_all_fields_test() ->
+    Patch = convert_unset_values(#{
+        <<"balance">> => <<"__ao-unset__">>,
+        <<"name">> => <<"__ao-unset__">>,
+        <<"config">> => <<"__ao-unset__">>
+    }),
+    Base = #{
+        <<"balance">> => <<"1000">>,
+        <<"name">> => <<"Alice">>,
+        <<"config">> => #{ <<"theme">> => <<"dark">> }
+    },
+    {ok, After} = dev_message:set(
+        Base,
+        Patch,
+        #{ hashpath => ignore }
+    ),
+    ?assertMatch(Res when map_size(Res) =:= 0, hb_private:reset(After)).
+
+%% @doc Demonstrate that the sentinel value in user-supplied data is
+%% indistinguishable from an intentional unset request. A user who
+%% legitimately stores the literal string "__ao-unset__" as a value
+%% will have that field silently removed.
+sentinel_collision_in_user_data_test() ->
+    %% Simulate a user who wants to store the literal string
+    %% "__ao-unset__" as a description or tag value.
+    UserData = #{
+        <<"description">> => <<"__ao-unset__">>,
+        <<"amount">> => <<"100">>
+    },
+    Converted = convert_unset_values(UserData),
+    %% The user's legitimate data is silently rewritten to `unset'.
+    ?assertEqual(unset, maps:get(<<"description">>, Converted)),
+    ?assertEqual(<<"100">>, maps:get(<<"amount">>, Converted)).
+
+%% @doc Show that an outbox message processed through preprocess_results
+%% also undergoes sentinel conversion. A malicious WASM process can
+%% craft outbox messages with the sentinel to strip fields from messages
+%% before they are delivered to target processes.
+sentinel_in_outbox_message_test() ->
+    Msg = #{
+        <<"Tags">> => [],
+        <<"target">> => <<"some-process-id">>,
+        <<"action">> => <<"Transfer">>,
+        <<"amount">> => <<"__ao-unset__">>
+    },
+    Processed = preprocess_results(Msg, #{}),
+    ?assertEqual(unset, maps:get(<<"amount">>, Processed)).
+
+%% @doc Verify that the sentinel inside a list element is NOT converted,
+%% creating an inconsistency: the same string is treated differently
+%% depending on whether it appears as a map value or list element.
+sentinel_in_list_not_converted_test() ->
+    Input = #{
+        <<"items">> => [<<"__ao-unset__">>, <<"normal">>]
+    },
+    Result = convert_unset_values(Input),
+    %% Lists are passed through unchanged — the sentinel persists.
+    ?assertEqual(
+        [<<"__ao-unset__">>, <<"normal">>],
+        maps:get(<<"items">>, Result)
+    ).
+
+%% @doc Confirm that non-map inputs pass through convert_unset_values
+%% unchanged. This is important because if a raw binary sentinel value
+%% is passed at the top level, it is NOT converted.
+convert_unset_passthrough_test() ->
+    ?assertEqual(<<"__ao-unset__">>,
+        convert_unset_values(<<"__ao-unset__">>)),
+    ?assertEqual(42, convert_unset_values(42)),
+    ?assertEqual(undefined, convert_unset_values(undefined)).
+
+%% @doc A patch targeting a nested path can selectively unset a single
+%% field inside a sub-message while leaving siblings intact.
+nested_selective_unset_test() ->
+    Patch = convert_unset_values(#{
+        <<"balances">> => #{
+            <<"alice">> => <<"__ao-unset__">>,
+            <<"bob">> => <<"200">>
+        }
+    }),
+    ?assertEqual(unset, maps:get(<<"alice">>,
+        maps:get(<<"balances">>, Patch))),
+    ?assertEqual(<<"200">>, maps:get(<<"bob">>,
+        maps:get(<<"balances">>, Patch))).
+
+%% @doc A patch processed through json_to_message with the sentinel in
+%% its tag values results in unset atoms in the output patches list.
+unset_in_json_to_message_patches_test() ->
+    %% Simulate the JSON structure returned by a WASM process.
+    JsonResp = #{
+        <<"Output">> => #{ <<"data">> => <<"ok">> },
+        <<"Messages">> => [],
+        <<"patches">> => [
+            #{
+                <<"Tags">> => [
+                    #{
+                        <<"name">> => <<"price">>,
+                        <<"value">> => <<"__ao-unset__">>
+                    }
+                ]
+            }
+        ]
+    },
+    {ok, Result} = json_to_message(JsonResp, #{}),
+    [PatchResult] = maps:get(<<"patches">>, Result),
+    ?assertEqual(unset, maps:get(<<"price">>, PatchResult)).
